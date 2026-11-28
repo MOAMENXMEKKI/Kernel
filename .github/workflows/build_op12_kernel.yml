@@ -225,57 +225,74 @@ jobs:
               KSU_GIT_VER=$(git -C "$KROOT/KernelSU-Next" rev-list --count HEAD 2>/dev/null || true)
               KSU_GIT_TAG=$(git -C "$KROOT/KernelSU-Next" describe --tags --abbrev=0 2>/dev/null || true)
             fi
-            echo "[INFO] Detected KSU_GIT_VER=${KSU_GIT_VER:-empty} KSU_GIT_TAG=${KSU_GIT_TAG:-empty}"
+            if [ -z "$KSU_GIT_VER" ] || [ "$KSU_GIT_VER" -le 10 ] 2>/dev/null; then
+              KSU_GIT_VER="33000"
+            fi
+            echo "[INFO] Detected KSU_GIT_VER=$KSU_GIT_VER KSU_GIT_TAG=${KSU_GIT_TAG:-empty}"
 
             if [ -L "$COMMON_DIR/drivers/kernelsu" ]; then
               local TARGET_KSU
               TARGET_KSU=$(readlink -f "$COMMON_DIR/drivers/kernelsu")
               rm -f "$COMMON_DIR/drivers/kernelsu"
-              cp -a "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
+              # Use -rL to dereference any internal symlinks so Bazel sandbox never sees broken/escaping symlinks
+              cp -rL "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
             fi
             [ -d "$COMMON_DIR/drivers/kernelsu" ] || return 1
 
-            # Ensure all uapi headers (e.g. uapi/app_profile.h, uapi/feature.h) are reachable inside Bazel sandbox
+            # Collect ALL uapi headers from anywhere in KernelSU-Next (dereferencing symlinks)
+            mkdir -p "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include/uapi"
             if [ -d "$KROOT/KernelSU-Next" ]; then
-              local FOUND_APP_PROF
-              FOUND_APP_PROF=$(find "$KROOT/KernelSU-Next" -name "app_profile.h" | head -n 1 || true)
-              if [ -n "$FOUND_APP_PROF" ]; then
-                local UAPI_SRC_DIR
-                UAPI_SRC_DIR=$(dirname "$FOUND_APP_PROF")
-                echo "[INFO] Found uapi headers at: $UAPI_SRC_DIR"
-                ls -la "$UAPI_SRC_DIR"
-                mkdir -p "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include/uapi"
-                cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/uapi/" 2>/dev/null || true
-                cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/include/uapi/" 2>/dev/null || true
-              fi
+              for udir in $(find "$KROOT/KernelSU-Next" -type d -name "uapi"); do
+                echo "[INFO] Copying uapi headers from: $udir"
+                cp -rL "$udir/"* "$COMMON_DIR/drivers/kernelsu/uapi/" 2>/dev/null || true
+                cp -rL "$udir/"* "$COMMON_DIR/drivers/kernelsu/include/uapi/" 2>/dev/null || true
+              done
             fi
 
+            # Pre-build audit: verify EVERY #include "uapi/..." referenced in drivers/kernelsu exists
+            echo "=== Auditing all #include \"uapi/...\" headers ==="
+            for hdr in $(grep -rohE '#include[[:space:]]+"uapi/[^"]+"' "$COMMON_DIR/drivers/kernelsu" | sed -E 's/.*"uapi\/([^"]+)".*/\1/' | sort -u); do
+              if [ ! -f "$COMMON_DIR/drivers/kernelsu/uapi/$hdr" ]; then
+                local FOUND_H
+                FOUND_H=$(find "$KROOT/KernelSU-Next" "$COMMON_DIR/drivers/kernelsu" -name "$(basename "$hdr")" 2>/dev/null | head -n 1 || true)
+                if [ -n "$FOUND_H" ]; then
+                  mkdir -p "$(dirname "$COMMON_DIR/drivers/kernelsu/uapi/$hdr")" "$(dirname "$COMMON_DIR/drivers/kernelsu/include/uapi/$hdr")"
+                  cp -L "$FOUND_H" "$COMMON_DIR/drivers/kernelsu/uapi/$hdr"
+                  cp -L "$FOUND_H" "$COMMON_DIR/drivers/kernelsu/include/uapi/$hdr"
+                  echo "[FIXED] Populated missing uapi/$hdr from $FOUND_H"
+                else
+                  echo "::warning::Referenced uapi/$hdr not found in KernelSU-Next tree! Listing all .h files:"
+                  find "$KROOT/KernelSU-Next" -name "*.h" | head -n 60
+                fi
+              else
+                echo "[OK] Verified uapi/$hdr"
+              fi
+            done
+            ls -la "$COMMON_DIR/drivers/kernelsu/uapi/"
+
             # Verify KSU_FEATURE_KERNEL_UMOUNT visibility in feature/kernel_umount.c
-            echo "=== Checking KSU_FEATURE_KERNEL_UMOUNT references ==="
-            grep -rn "KSU_FEATURE_KERNEL_UMOUNT" "$COMMON_DIR/drivers/kernelsu" || true
             if [ -f "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c" ]; then
               if [ -f "$COMMON_DIR/drivers/kernelsu/uapi/feature.h" ] && ! grep -q "uapi/feature.h" "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"; then
                 sed -i '1i #include "uapi/feature.h"' "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"
               fi
               if ! grep -rq "KSU_FEATURE_KERNEL_UMOUNT[[:space:]]*=" "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include" 2>/dev/null && \
                  ! grep -rq "#define[[:space:]]\+KSU_FEATURE_KERNEL_UMOUNT" "$COMMON_DIR/drivers/kernelsu" 2>/dev/null; then
-                echo "[INFO] Defining fallback KSU_FEATURE_KERNEL_UMOUNT in feature/kernel_umount.c"
                 sed -i '1i #ifndef KSU_FEATURE_KERNEL_UMOUNT\n#define KSU_FEATURE_KERNEL_UMOUNT 1\n#endif' "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"
               fi
             fi
 
-            # Patch Kbuild: fix real version/tag fallback (Bazel sandbox has no .git) & clean include paths (NO -I.../uapi shadowing!)
+            # Patch Kbuild: fix real version/tag fallback & clean include paths for all subdirs
             if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
-              if [ -n "$KSU_GIT_VER" ] && [ "$KSU_GIT_VER" -gt 10 ] 2>/dev/null; then
-                sed -i "s/KSU_GIT_VERSION := 1\b/KSU_GIT_VERSION := $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
-                sed -i "s/KSU_VERSION := 1\b/KSU_VERSION := $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
-                sed -i "s/version fallback: 1/version fallback: $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
-              fi
+              sed -i -E "s/(KSU_(GIT_)?VERSION[[:space:]]*[:?]?=[[:space:]]*)1\b/\1$KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+              sed -i "s/version fallback: 1/version fallback: $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
               if [ -n "$KSU_GIT_TAG" ]; then
                 sed -i "s/v0\.0\.1/$KSU_GIT_TAG/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
               fi
-              echo "" >> "$COMMON_DIR/drivers/kernelsu/Kbuild"
-              echo 'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include' >> "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              {
+                echo ""
+                echo 'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include'
+                echo 'subdir-ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include'
+              } >> "$COMMON_DIR/drivers/kernelsu/Kbuild"
               echo "[INFO] Patched drivers/kernelsu/Kbuild (last 6 lines):"
               tail -n 6 "$COMMON_DIR/drivers/kernelsu/Kbuild"
             fi
