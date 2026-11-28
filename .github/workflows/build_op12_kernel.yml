@@ -235,7 +235,7 @@ jobs:
             fi
             [ -d "$COMMON_DIR/drivers/kernelsu" ] || return 1
 
-            # Ensure all uapi headers (e.g. uapi/app_profile.h) are reachable inside Bazel sandbox
+            # Ensure all uapi headers (e.g. uapi/app_profile.h, uapi/feature.h) are reachable inside Bazel sandbox
             if [ -d "$KROOT/KernelSU-Next" ]; then
               local FOUND_APP_PROF
               FOUND_APP_PROF=$(find "$KROOT/KernelSU-Next" -name "app_profile.h" | head -n 1 || true)
@@ -243,26 +243,41 @@ jobs:
                 local UAPI_SRC_DIR
                 UAPI_SRC_DIR=$(dirname "$FOUND_APP_PROF")
                 echo "[INFO] Found uapi headers at: $UAPI_SRC_DIR"
+                ls -la "$UAPI_SRC_DIR"
                 mkdir -p "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include/uapi"
                 cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/uapi/" 2>/dev/null || true
                 cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/include/uapi/" 2>/dev/null || true
               fi
             fi
 
-            # Inject real version/tag at top and explicit include paths at bottom of Kbuild (Bazel sandbox has no .git)
+            # Verify KSU_FEATURE_KERNEL_UMOUNT visibility in feature/kernel_umount.c
+            echo "=== Checking KSU_FEATURE_KERNEL_UMOUNT references ==="
+            grep -rn "KSU_FEATURE_KERNEL_UMOUNT" "$COMMON_DIR/drivers/kernelsu" || true
+            if [ -f "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c" ]; then
+              if [ -f "$COMMON_DIR/drivers/kernelsu/uapi/feature.h" ] && ! grep -q "uapi/feature.h" "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"; then
+                sed -i '1i #include "uapi/feature.h"' "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"
+              fi
+              if ! grep -rq "KSU_FEATURE_KERNEL_UMOUNT[[:space:]]*=" "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include" 2>/dev/null && \
+                 ! grep -rq "#define[[:space:]]\+KSU_FEATURE_KERNEL_UMOUNT" "$COMMON_DIR/drivers/kernelsu" 2>/dev/null; then
+                echo "[INFO] Defining fallback KSU_FEATURE_KERNEL_UMOUNT in feature/kernel_umount.c"
+                sed -i '1i #ifndef KSU_FEATURE_KERNEL_UMOUNT\n#define KSU_FEATURE_KERNEL_UMOUNT 1\n#endif' "$COMMON_DIR/drivers/kernelsu/feature/kernel_umount.c"
+              fi
+            fi
+
+            # Patch Kbuild: fix real version/tag fallback (Bazel sandbox has no .git) & clean include paths (NO -I.../uapi shadowing!)
             if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
-              local KBUILD_TMP="$WORK_DIR/Kbuild.patched"
-              {
-                [ -n "$KSU_GIT_VER" ] && echo "KSU_GIT_VERSION := $KSU_GIT_VER"
-                [ -n "$KSU_GIT_TAG" ] && echo "KSU_VERSION_TAG := $KSU_GIT_TAG"
-                cat "$COMMON_DIR/drivers/kernelsu/Kbuild"
-                echo ""
-                echo 'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(srctree)/$(src)/uapi'
-              } > "$KBUILD_TMP"
-              mv "$KBUILD_TMP" "$COMMON_DIR/drivers/kernelsu/Kbuild"
-              echo "[INFO] Patched drivers/kernelsu/Kbuild (top 4 + bottom 4 lines):"
-              head -n 4 "$COMMON_DIR/drivers/kernelsu/Kbuild"
-              tail -n 4 "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              if [ -n "$KSU_GIT_VER" ] && [ "$KSU_GIT_VER" -gt 10 ] 2>/dev/null; then
+                sed -i "s/KSU_GIT_VERSION := 1\b/KSU_GIT_VERSION := $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+                sed -i "s/KSU_VERSION := 1\b/KSU_VERSION := $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+                sed -i "s/version fallback: 1/version fallback: $KSU_GIT_VER/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+              fi
+              if [ -n "$KSU_GIT_TAG" ]; then
+                sed -i "s/v0\.0\.1/$KSU_GIT_TAG/g" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+              fi
+              echo "" >> "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              echo 'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include' >> "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              echo "[INFO] Patched drivers/kernelsu/Kbuild (last 6 lines):"
+              tail -n 6 "$COMMON_DIR/drivers/kernelsu/Kbuild"
             fi
             return 0
           }
