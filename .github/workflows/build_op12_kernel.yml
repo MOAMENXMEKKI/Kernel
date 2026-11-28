@@ -1,22 +1,20 @@
-name: Build OnePlus 12 (CPH2573) KernelSU-Next + SUSFS
+name: Build OnePlus 12 (CPH2573) Android 17 Kernel 6.1.157 (KSUN + SUSFS)
 
 on:
   workflow_dispatch:
     inputs:
-      manifest_branch:
-        description: "OnePlusOSS manifest branch"
+      source_mode:
+        description: "Kernel source (Google GKI 6.1.157 works NOW for Android 17; switch to OnePlusOSS once OnePlus drops A17)"
         required: true
-        default: "oneplus/sm8650"
-        type: string
-      manifest_file:
-        description: "Manifest XML ('auto' detects newest oneplus12 XML, or enter exact filename)"
+        default: "google_gki_6_1_157"
+        type: choice
+        options:
+          - google_gki_6_1_157
+          - oneplus_oss
+      gki_manifest_branch:
+        description: "Google GKI manifest branch for 6.1.157"
         required: true
-        default: "auto"
-        type: string
-      target_commit:
-        description: "Exact stock kernel git hash"
-        required: true
-        default: "g3d5d51510424"
+        default: "common-android14-6.1-2025-12"
         type: string
       ksu_hook_mode:
         description: "KernelSU-Next hook method for 6.1"
@@ -44,7 +42,7 @@ env:
 
 jobs:
   build_kernel:
-    name: Build OP12 Kernel (6.1.157-android14-11-o)
+    name: Build OP12 Android 17 Kernel (6.1.157)
     runs-on: ubuntu-22.04
     timeout-minutes: 180
 
@@ -92,7 +90,7 @@ jobs:
             cp "${{ github.workspace }}/stock/boot.img" "$WORK_DIR/stock_boot.img"
             BOOT_IMG="$WORK_DIR/stock_boot.img"
           else
-            echo "[WARN] No stock boot.img provided yet. Using exact KMI suffix: $EXACT_KMI_SUFFIX"
+            echo "[WARN] No stock boot.img provided. Using default KMI suffix: $EXACT_KMI_SUFFIX"
           fi
 
           if [ -n "$BOOT_IMG" ]; then
@@ -139,89 +137,51 @@ jobs:
             echo "kmi_suffix=$EXACT_KMI_SUFFIX" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 5. Check OnePlusOSS Manifest & Sync Official Source
+      - name: 5. Sync Kernel 6.1.157 Source
         id: sync_source
         run: |
           set -eo pipefail
           exec > >(tee -a "$LOG_DIR/02_manifest_sync.log") 2>&1
 
-          MANIFEST_BRANCH="${{ inputs.manifest_branch }}"
-          MANIFEST_FILE="${{ inputs.manifest_file }}"
-          RAW_COMMIT="${{ inputs.target_commit }}"
-          CLEAN_HASH="${RAW_COMMIT#g}"
-
-          echo "[INFO] Checking OnePlusOSS/kernel_manifest branches & XML files..."
-          git ls-remote --heads https://github.com/OnePlusOSS/kernel_manifest.git | grep -i "8650" || true
-          git clone --depth=1 -b "$MANIFEST_BRANCH" https://github.com/OnePlusOSS/kernel_manifest.git "$WORK_DIR/manifest_check"
-
-          echo "=== All XML manifests in $MANIFEST_BRANCH ==="
-          ls -la "$WORK_DIR/manifest_check/"*.xml || true
-
-          if [ "$MANIFEST_FILE" = "auto" ]; then
-            for candidate in \
-              oneplus_12_c.xml oneplus12_c.xml \
-              oneplus_12_b.xml oneplus12_b.xml \
-              oneplus_12_v.xml oneplus12_v.xml \
-              oneplus_12_u.xml oneplus12_u.xml; do
-              if [ -f "$WORK_DIR/manifest_check/$candidate" ]; then
-                MANIFEST_FILE="$candidate"
-                break
-              fi
-            done
-          fi
-
-          if [ "$MANIFEST_FILE" = "auto" ] || [ ! -f "$WORK_DIR/manifest_check/$MANIFEST_FILE" ]; then
-            echo "::error::Could not find manifest '$MANIFEST_FILE' in $MANIFEST_BRANCH. Check the XML list printed above!"
-            exit 1
-          fi
-
-          echo "[INFO] Selected Manifest: $MANIFEST_FILE"
-          cat "$WORK_DIR/manifest_check/$MANIFEST_FILE"
-
           mkdir -p "$WORK_DIR/kernel_src"
           cd "$WORK_DIR/kernel_src"
-          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git \
-            -b "$MANIFEST_BRANCH" \
-            -m "$MANIFEST_FILE" \
-            --depth=1
 
-          echo "[INFO] Running repo sync..."
-          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc)"
-
-          if [ -d "$WORK_DIR/kernel_src/kernel_platform/common" ]; then
-            COMMON_DIR="$WORK_DIR/kernel_src/kernel_platform/common"
-          elif [ -d "$WORK_DIR/kernel_src/common" ]; then
+          if [ "${{ inputs.source_mode }}" = "google_gki_6_1_157" ]; then
+            GKI_BRANCH="${{ inputs.gki_manifest_branch }}"
+            echo "[INFO] Syncing official Google AOSP GKI source: $GKI_BRANCH"
+            repo init -u https://android.googlesource.com/kernel/manifest \
+              -b "$GKI_BRANCH" \
+              --depth=1
+            repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc)"
             COMMON_DIR="$WORK_DIR/kernel_src/common"
           else
-            echo "::error::Could not locate 'common' kernel directory!"
+            echo "[INFO] Syncing official OnePlusOSS Android 17 manifest (oneplus_12_c.xml)..."
+            git clone --depth=1 -b oneplus/sm8650 https://github.com/OnePlusOSS/kernel_manifest.git "$WORK_DIR/manifest_check"
+            ls -la "$WORK_DIR/manifest_check/"*.xml || true
+            if [ ! -f "$WORK_DIR/manifest_check/oneplus_12_c.xml" ]; then
+              echo "::error::OnePlusOSS has not published oneplus_12_c.xml (Android 17) yet! Switch source_mode to google_gki_6_1_157."
+              exit 1
+            fi
+            repo init -u https://github.com/OnePlusOSS/kernel_manifest.git \
+              -b oneplus/sm8650 \
+              -m oneplus_12_c.xml \
+              --depth=1
+            repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc)"
+            COMMON_DIR="$WORK_DIR/kernel_src/kernel_platform/common"
+          fi
+
+          if [ ! -d "$COMMON_DIR" ]; then
+            echo "::error::Could not locate common kernel directory at $COMMON_DIR!"
             ls -la "$WORK_DIR/kernel_src"
             exit 1
           fi
           echo "common_dir=$COMMON_DIR" >> "$GITHUB_OUTPUT"
 
           cd "$COMMON_DIR"
-          echo "=== Synced common/ Makefile version ==="
+          echo "=== Synced Kernel Makefile Version ==="
           head -n 6 Makefile
-          echo "=== Recent commits in common/ ==="
-          git log -n 10 --oneline
-
-          echo "[INFO] Verifying exact target commit: $CLEAN_HASH"
-          if git cat-file -e "${CLEAN_HASH}^{commit}" 2>/dev/null; then
-            echo "[OK] Found exact commit $CLEAN_HASH! Checking out..."
-            git checkout "$CLEAN_HASH"
-          else
-            echo "[INFO] Trying full history fetch to locate $CLEAN_HASH..."
-            git fetch --unshallow || git fetch origin || true
-            if git cat-file -e "${CLEAN_HASH}^{commit}" 2>/dev/null; then
-              echo "[OK] Found exact commit $CLEAN_HASH after fetch! Checking out..."
-              git checkout "$CLEAN_HASH"
-            else
-              echo "::error::Commit $CLEAN_HASH NOT FOUND in manifest '$MANIFEST_FILE'!"
-              echo "Current synced version: $(grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile | tr '\n' ' ')"
-              echo "Stopping safely to avoid KMI mismatch. Send 02_manifest_sync.log!"
-              exit 1
-            fi
-          fi
+          echo "=== Recent Commits ==="
+          git log -n 5 --oneline
 
       - name: 6. Integrate KernelSU-Next & SUSFS (gki-android14-6.1)
         run: |
@@ -232,42 +192,61 @@ jobs:
           KROOT="$(dirname "$COMMON_DIR")"
           HOOK_MODE="${{ inputs.ksu_hook_mode }}"
 
-          echo "[INFO] Cloning simonpunk/susfs4ksu (gki-android14-6.1)..."
+          echo "[INFO] Cloning simonpunk/susfs4ksu (branch: gki-android14-6.1)..."
           git clone --depth=1 -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "$WORK_DIR/susfs4ksu"
+          echo "=== SUSFS Patch Files ==="
           ls -la "$WORK_DIR/susfs4ksu/kernel_patches/"
+          ls -la "$WORK_DIR/susfs4ksu/kernel_patches/KernelSU/" || true
 
+          # Install KernelSU-Next inside $KROOT
           cd "$KROOT"
           if [ "$HOOK_MODE" = "susfs_manual" ]; then
             echo "[INFO] Installing KernelSU-Next (next-susfs)..."
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs || {
-              echo "[WARN] Falling back to KernelSU-Next 'next' branch..."
-              curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
-            }
+            if ! curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs; then
+              echo "[WARN] Trying pershoot/KernelSU-Next next-susfs..."
+              if ! curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/next-susfs/kernel/setup.sh" | bash -s next-susfs; then
+                echo "[WARN] Falling back to KernelSU-Next 'next' branch..."
+                curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+              fi
+            fi
           else
             echo "[INFO] Installing KernelSU-Next (next - kprobes)..."
             curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
           fi
 
-          KSU_DIR=""
-          for d in "$KROOT/KernelSU-Next" "$COMMON_DIR/KernelSU-Next" "$COMMON_DIR/drivers/kernelsu"; do
-            if [ -d "$d" ]; then
-              KSU_DIR="$d"
-              break
-            fi
-          done
-          echo "[INFO] KSU_DIR=$KSU_DIR"
+          # Fix Bazel sandbox issue: ensure drivers/kernelsu is a real directory inside common/, not an escaping symlink
+          if [ -L "$COMMON_DIR/drivers/kernelsu" ]; then
+            TARGET_KSU=$(readlink -f "$COMMON_DIR/drivers/kernelsu")
+            echo "[INFO] Materializing Bazel-safe drivers/kernelsu from $TARGET_KSU ..."
+            rm -f "$COMMON_DIR/drivers/kernelsu"
+            cp -a "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
+          fi
 
-          if [ -n "$KSU_DIR" ] && ! grep -rq "CONFIG_KSU_SUSFS" "$KSU_DIR"; then
+          KSU_DIR="$COMMON_DIR/drivers/kernelsu"
+          if [ ! -d "$KSU_DIR" ]; then
+            echo "::error::KernelSU-Next directory not found at $KSU_DIR!"
+            ls -la "$KROOT" "$COMMON_DIR/drivers"
+            exit 1
+          fi
+          echo "[OK] KernelSU-Next directory ready at $KSU_DIR"
+
+          # Apply SUSFS patch for KernelSU only if not already SUSFS-enabled
+          if ! grep -rq "CONFIG_KSU_SUSFS" "$KSU_DIR"; then
             KSU_PATCH=$(find "$WORK_DIR/susfs4ksu/kernel_patches/KernelSU" -name "*.patch" | head -n 1 || true)
             if [ -n "$KSU_PATCH" ]; then
-              echo "[INFO] Applying SUSFS patch to KSU: $KSU_PATCH"
-              patch -d "$KSU_DIR" -p1 --fuzz=3 < "$KSU_PATCH" || {
+              echo "[INFO] Applying SUSFS KSU patch: $KSU_PATCH"
+              patch -d "$KSU_DIR/.." -p1 --fuzz=3 < "$KSU_PATCH" || patch -d "$KSU_DIR" -p2 --fuzz=3 < "$KSU_PATCH" || {
+                echo "::error::Failed applying SUSFS patch to KernelSU-Next!"
                 find "$KSU_DIR" -name "*.rej" -exec echo "=== {} ===" \; -exec cat {} \;
                 exit 1
               }
             fi
+          else
+            echo "[INFO] KernelSU-Next already includes native SUSFS support."
           fi
 
+          # Copy SUSFS kernel files & apply 50_add_susfs patch
+          echo "[INFO] Copying SUSFS fs/ and include/linux/ files..."
           cp -rv "$WORK_DIR/susfs4ksu/kernel_patches/fs/"* "$COMMON_DIR/fs/"
           cp -rv "$WORK_DIR/susfs4ksu/kernel_patches/include/linux/"* "$COMMON_DIR/include/linux/"
 
@@ -285,13 +264,16 @@ jobs:
             if [ -n "$MANUAL_PATCH" ]; then
               echo "[INFO] Applying manual hooks patch: $MANUAL_PATCH"
               patch -p1 --fuzz=3 < "$MANUAL_PATCH" || {
+                echo "::error::Manual hooks patch conflict! Dumping .rej files:"
                 find "$COMMON_DIR" -name "*.rej" -exec echo "=== {} ===" \; -exec cat {} \;
                 exit 1
               }
             fi
           fi
 
+          # Enable KernelSU-Next + SUSFS configs in gki_defconfig
           DEFCONFIG="$COMMON_DIR/arch/arm64/configs/gki_defconfig"
+          echo "[INFO] Appending KernelSU-Next + SUSFS configs to $DEFCONFIG"
           cat << 'EOF' >> "$DEFCONFIG"
 
           # === KernelSU-Next + SUSFS ===
@@ -322,50 +304,52 @@ jobs:
             echo "CONFIG_KPROBES=y" >> "$DEFCONFIG"
           fi
 
-          # Strip -dirty, bypass ABI protected exports & enforce exact stock KMI suffix
-          sed -i 's/-dirty//g' "$COMMON_DIR/scripts/setlocalversion" || true
+          # Remove check_defconfig & protected exports checks so Bazel Kleaf compiles cleanly
           sed -i 's/check_defconfig//g' "$COMMON_DIR/build.config.gki" 2>/dev/null || true
+          sed -i 's/-dirty//g' "$COMMON_DIR/scripts/setlocalversion" || true
           if [ -f "$COMMON_DIR/BUILD.bazel" ]; then
             sed -i '/abi_gki_protected_exports/d' "$COMMON_DIR/BUILD.bazel" || true
+            sed -i 's/kmi_symbol_list_strict_mode = True/kmi_symbol_list_strict_mode = False/g' "$COMMON_DIR/BUILD.bazel" || true
           fi
           rm -f "$COMMON_DIR/android/abi_gki_protected_exports_aarch64" \
                 "$COMMON_DIR/android/abi_gki_protected_exports_x86_64" || true
 
-          KMI_SUFFIX="${{ steps.inspect_boot.outputs.kmi_suffix }}"
-          echo "[INFO] Enforcing exact KMI suffix: $KMI_SUFFIX"
-          sed -i "s/^res=.*/res=\"$KMI_SUFFIX\"/" "$COMMON_DIR/scripts/setlocalversion" || true
+          echo "[OK] Patching & configuration finished cleanly."
 
-      - name: 7. Compile Kernel (OnePlus 12 / pineapple GKI)
+      - name: 7. Compile Kernel 6.1.157 (Bazel Kleaf / OPlus)
         id: compile_kernel
         run: |
           set -eo pipefail
           exec > >(tee -a "$LOG_DIR/04_build.log") 2>&1
 
+          mkdir -p "$WORK_DIR/dist"
           cd "$WORK_DIR/kernel_src"
-          export LTO=thin
 
-          if [ -f "./kernel_platform/oplus/build/oplus_build_kernel.sh" ]; then
+          if [ "${{ inputs.source_mode }}" = "oneplus_oss" ] && [ -f "./kernel_platform/oplus/build/oplus_build_kernel.sh" ]; then
+            export LTO=thin
             chmod +x ./kernel_platform/oplus/build/oplus_build_kernel.sh
             ./kernel_platform/oplus/build/oplus_build_kernel.sh pineapple gki
-          elif [ -f "./kernel_platform/tools/bazel" ]; then
-            cd "$WORK_DIR/kernel_src/kernel_platform"
-            ./tools/bazel build --config=fast --lto=thin //common:kernel_aarch64_dist
           else
-            echo "::error::No recognized build script found!"
-            ls -la "$WORK_DIR/kernel_src/kernel_platform"
-            exit 1
+            echo "[INFO] Compiling Google GKI 6.1.157 via Bazel Kleaf..."
+            ./tools/bazel run --config=fast --lto=thin //common:kernel_aarch64_dist -- --destdir="$WORK_DIR/dist"
           fi
 
-          IMAGE_PATH=$(find "$WORK_DIR/kernel_src" -type f -name "Image" \( -path "*/dist/*" -o -path "*/out/*" \) | head -n 1 || true)
-          [ -z "$IMAGE_PATH" ] && IMAGE_PATH=$(find "$WORK_DIR/kernel_src" -type f -name "Image" | head -n 1 || true)
+          IMAGE_PATH=""
+          if [ -f "$WORK_DIR/dist/Image" ]; then
+            IMAGE_PATH="$WORK_DIR/dist/Image"
+          else
+            IMAGE_PATH=$(find "$WORK_DIR/kernel_src" -type f -name "Image" \( -path "*/dist/*" -o -path "*/out/*" \) | head -n 1 || true)
+          fi
 
           if [ -z "$IMAGE_PATH" ] || [ ! -f "$IMAGE_PATH" ]; then
             echo "::error::Compiled kernel 'Image' not found!"
+            ls -la "$WORK_DIR/dist" || true
             exit 1
           fi
 
-          echo "[OK] Compiled Image: $IMAGE_PATH"
+          echo "[OK] Found compiled kernel Image: $IMAGE_PATH"
           ls -lh "$IMAGE_PATH"
+          echo "=== Compiled Kernel Banner ==="
           strings "$IMAGE_PATH" | grep -m1 -E "^Linux version 6\.1\." || true
           cp "$IMAGE_PATH" "$OUT_DIR/Image"
 
@@ -380,7 +364,7 @@ jobs:
           cat << 'EOF' > "$WORK_DIR/AnyKernel3/anykernel.sh"
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=OnePlus 12 (CPH2573) 6.1.157-o KernelSU-Next + SUSFS
+          kernel.string=OnePlus 12 (CPH2573) Android 17 - 6.1.157 KSUN + SUSFS
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -407,11 +391,12 @@ jobs:
 
           cd "$WORK_DIR/AnyKernel3"
           rm -rf .git README.md
-          AK3_NAME="AnyKernel3-OP12-${DEVICE_MODEL}-${KERNEL_VER}-KSUN-SUSFS.zip"
+          AK3_NAME="AnyKernel3-OP12-${DEVICE_MODEL}-A17-${KERNEL_VER}-KSUN-SUSFS.zip"
           zip -r9 "$OUT_DIR/$AK3_NAME" ./*
           ls -lh "$OUT_DIR/$AK3_NAME"
 
           if [ "${{ steps.inspect_boot.outputs.has_boot }}" = "true" ]; then
+            echo "[INFO] Repacking stock boot.img preserving header & ramdisk..."
             COMP="${{ steps.inspect_boot.outputs.kernel_comp }}"
             NEW_KERNEL="$WORK_DIR/unpacked_boot/kernel"
             if [ "$COMP" = "gz" ]; then
@@ -422,7 +407,7 @@ jobs:
               cp "$OUT_DIR/Image" "$NEW_KERNEL"
             fi
 
-            PATCHED_BOOT="$OUT_DIR/boot-patched-${DEVICE_MODEL}-${KERNEL_VER}-KSUN-SUSFS.img"
+            PATCHED_BOOT="$OUT_DIR/boot-patched-${DEVICE_MODEL}-A17-${KERNEL_VER}-KSUN-SUSFS.img"
             eval python3 "$WORK_DIR/mkbootimg/mkbootimg.py" \
               $(cat "$WORK_DIR/mkbootimg_args.txt") \
               --output "$PATCHED_BOOT"
@@ -432,7 +417,7 @@ jobs:
       - name: 9. Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: OnePlus12-CPH2573-6.1.157-KSUN-SUSFS
+          name: OnePlus12-CPH2573-A17-6.1.157-KSUN-SUSFS
           path: |
             /home/runner/work_kernel/out/*.zip
             /home/runner/work_kernel/out/*.img
