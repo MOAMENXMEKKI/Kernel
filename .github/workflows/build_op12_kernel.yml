@@ -193,57 +193,104 @@ jobs:
           HOOK_MODE="${{ inputs.ksu_hook_mode }}"
 
           echo "[INFO] Cloning simonpunk/susfs4ksu (branch: gki-android14-6.1)..."
-          git clone --depth=1 -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "$WORK_DIR/susfs4ksu"
-          echo "=== SUSFS Patch Files ==="
-          ls -la "$WORK_DIR/susfs4ksu/kernel_patches/"
-          ls -la "$WORK_DIR/susfs4ksu/kernel_patches/KernelSU/" || true
+          git clone -b gki-android14-6.1 https://gitlab.com/simonpunk/susfs4ksu.git "$WORK_DIR/susfs4ksu"
+          echo "=== SUSFS HEAD info ==="
+          git -C "$WORK_DIR/susfs4ksu" log -n 3 --oneline
+          grep -n "SUSFS_VERSION" "$WORK_DIR/susfs4ksu/kernel_patches/include/linux/susfs.h" || true
 
-          # Install KernelSU-Next inside $KROOT
-          cd "$KROOT"
-          if [ "$HOOK_MODE" = "susfs_manual" ]; then
-            echo "[INFO] Installing KernelSU-Next (next-susfs)..."
-            if ! curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs; then
-              echo "[WARN] Trying pershoot/KernelSU-Next next-susfs..."
-              if ! curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/next-susfs/kernel/setup.sh" | bash -s next-susfs; then
-                echo "[WARN] Falling back to KernelSU-Next 'next' branch..."
-                curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+          # Detect whether susfs4ksu HEAD uses v2.x API (void __user **user_info)
+          SUSFS_IS_V2=false
+          if grep -q "void susfs_add_sus_path(void __user \*\*user_info)" "$WORK_DIR/susfs4ksu/kernel_patches/include/linux/susfs.h"; then
+            SUSFS_IS_V2=true
+          fi
+          echo "[INFO] susfs4ksu HEAD is v2.x API: $SUSFS_IS_V2"
+
+          # Helper to install a KernelSU-Next repo/branch and materialize drivers/kernelsu
+          install_ksun() {
+            local REPO_URL="$1"
+            local BRANCH="$2"
+            echo "[INFO] Trying KernelSU-Next from $REPO_URL (branch: $BRANCH)..."
+            rm -rf "$KROOT/KernelSU-Next" "$COMMON_DIR/drivers/kernelsu"
+            git -C "$COMMON_DIR" checkout -- drivers/Makefile drivers/Kconfig 2>/dev/null || true
+            cd "$KROOT"
+            if ! curl -LSsf "https://raw.githubusercontent.com/${REPO_URL}/refs/heads/${BRANCH}/kernel/setup.sh" | bash -s "$BRANCH"; then
+              return 1
+            fi
+            if [ -L "$COMMON_DIR/drivers/kernelsu" ]; then
+              local TARGET_KSU
+              TARGET_KSU=$(readlink -f "$COMMON_DIR/drivers/kernelsu")
+              rm -f "$COMMON_DIR/drivers/kernelsu"
+              cp -a "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
+            fi
+            [ -d "$COMMON_DIR/drivers/kernelsu" ]
+          }
+
+          # Helper to verify KSU calls match SUSFS v2.x API (void __user **user_info, no v1 struct cast)
+          ksu_matches_v2() {
+            local KDIR="$COMMON_DIR/drivers/kernelsu"
+            grep -rq "CONFIG_KSU_SUSFS" "$KDIR" || return 1
+            if grep -rq "susfs_add_sus_path((struct st_susfs_sus_path" "$KDIR"; then
+              return 1
+            fi
+            grep -rq "susfs_add_sus_path(" "$KDIR"
+          }
+
+          MATCHED=false
+          if [ "$SUSFS_IS_V2" = "true" ]; then
+            # Try v2-compatible KernelSU-Next SUSFS branches first
+            for pair in \
+              "pershoot/KernelSU-Next dev-susfs" \
+              "KernelSU-Next/KernelSU-Next dev_susfs" \
+              "KernelSU-Next/KernelSU-Next dev-susfs" \
+              "KernelSU-Next/KernelSU-Next dev"; do
+              REPO_SPEC=$(echo "$pair" | awk '{print $1}')
+              BR_SPEC=$(echo "$pair" | awk '{print $2}')
+              if install_ksun "$REPO_SPEC" "$BR_SPEC"; then
+                if ksu_matches_v2; then
+                  echo "[OK] Matched SUSFS v2.x API with $REPO_SPEC ($BR_SPEC)!"
+                  MATCHED=true
+                  break
+                else
+                  # Try applying susfs4ksu's own 10_enable_susfs_for_ksu.patch if KSU doesn't have SUSFS yet
+                  if ! grep -rq "CONFIG_KSU_SUSFS" "$COMMON_DIR/drivers/kernelsu"; then
+                    KSU_PATCH=$(find "$WORK_DIR/susfs4ksu/kernel_patches/KernelSU" -name "*.patch" | head -n 1 || true)
+                    if [ -n "$KSU_PATCH" ] && patch -d "$COMMON_DIR/drivers/kernelsu" -p2 --dry-run --fuzz=3 < "$KSU_PATCH" >/dev/null 2>&1; then
+                      echo "[OK] Applying susfs4ksu KSU patch ($KSU_PATCH) onto $REPO_SPEC ($BR_SPEC)..."
+                      patch -d "$COMMON_DIR/drivers/kernelsu" -p2 --fuzz=3 < "$KSU_PATCH"
+                      if ksu_matches_v2; then
+                        MATCHED=true
+                        break
+                      fi
+                    fi
+                  fi
+                fi
               fi
+            done
+          fi
+
+          # Guaranteed fallback: align susfs4ksu to the exact v1.5.x commit matching KernelSU-Next next-susfs
+          if [ "$MATCHED" = "false" ]; then
+            echo "[WARN] No v2.x KSU-Next branch matched automatically. Aligning susfs4ksu to latest v1.5.x commit matching KernelSU-Next next-susfs..."
+            install_ksun "KernelSU-Next/KernelSU-Next" "next-susfs" || install_ksun "pershoot/KernelSU-Next" "next-susfs"
+            V1_COMMIT=""
+            for c in $(git -C "$WORK_DIR/susfs4ksu" log --format="%H" -- kernel_patches/include/linux/susfs.h); do
+              if git -C "$WORK_DIR/susfs4ksu" show "$c:kernel_patches/include/linux/susfs.h" 2>/dev/null | grep -q "int susfs_add_sus_path(struct st_susfs_sus_path"; then
+                V1_COMMIT="$c"
+                break
+              fi
+            done
+            if [ -z "$V1_COMMIT" ]; then
+              echo "::error::Could not find matching SUSFS v1.5.x commit in susfs4ksu!"
+              exit 1
             fi
-          else
-            echo "[INFO] Installing KernelSU-Next (next - kprobes)..."
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+            echo "[OK] Checking out matching susfs4ksu v1.5.x commit: $V1_COMMIT"
+            git -C "$WORK_DIR/susfs4ksu" checkout "$V1_COMMIT"
           fi
 
-          # Fix Bazel sandbox issue: ensure drivers/kernelsu is a real directory inside common/, not an escaping symlink
-          if [ -L "$COMMON_DIR/drivers/kernelsu" ]; then
-            TARGET_KSU=$(readlink -f "$COMMON_DIR/drivers/kernelsu")
-            echo "[INFO] Materializing Bazel-safe drivers/kernelsu from $TARGET_KSU ..."
-            rm -f "$COMMON_DIR/drivers/kernelsu"
-            cp -a "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
-          fi
-
-          KSU_DIR="$COMMON_DIR/drivers/kernelsu"
-          if [ ! -d "$KSU_DIR" ]; then
-            echo "::error::KernelSU-Next directory not found at $KSU_DIR!"
-            ls -la "$KROOT" "$COMMON_DIR/drivers"
-            exit 1
-          fi
-          echo "[OK] KernelSU-Next directory ready at $KSU_DIR"
-
-          # Apply SUSFS patch for KernelSU only if not already SUSFS-enabled
-          if ! grep -rq "CONFIG_KSU_SUSFS" "$KSU_DIR"; then
-            KSU_PATCH=$(find "$WORK_DIR/susfs4ksu/kernel_patches/KernelSU" -name "*.patch" | head -n 1 || true)
-            if [ -n "$KSU_PATCH" ]; then
-              echo "[INFO] Applying SUSFS KSU patch: $KSU_PATCH"
-              patch -d "$KSU_DIR/.." -p1 --fuzz=3 < "$KSU_PATCH" || patch -d "$KSU_DIR" -p2 --fuzz=3 < "$KSU_PATCH" || {
-                echo "::error::Failed applying SUSFS patch to KernelSU-Next!"
-                find "$KSU_DIR" -name "*.rej" -exec echo "=== {} ===" \; -exec cat {} \;
-                exit 1
-              }
-            fi
-          else
-            echo "[INFO] KernelSU-Next already includes native SUSFS support."
-          fi
+          echo "=== Final API Verification ==="
+          grep -n "SUSFS_VERSION" "$WORK_DIR/susfs4ksu/kernel_patches/include/linux/susfs.h" || true
+          grep -n "susfs_add_sus_path(" "$WORK_DIR/susfs4ksu/kernel_patches/include/linux/susfs.h" || true
+          grep -rn "susfs_add_sus_path(" "$COMMON_DIR/drivers/kernelsu" || true
 
           # Copy SUSFS kernel files & apply 50_add_susfs patch
           echo "[INFO] Copying SUSFS fs/ and include/linux/ files..."
