@@ -205,7 +205,7 @@ jobs:
           fi
           echo "[INFO] susfs4ksu HEAD is v2.x API: $SUSFS_IS_V2"
 
-          # Helper to install a KernelSU-Next repo/branch and materialize drivers/kernelsu
+          # Helper to install a KernelSU-Next repo/branch and materialize Bazel-safe drivers/kernelsu
           install_ksun() {
             local REPO_URL="$1"
             local BRANCH="$2"
@@ -216,13 +216,55 @@ jobs:
             if ! curl -LSsf "https://raw.githubusercontent.com/${REPO_URL}/refs/heads/${BRANCH}/kernel/setup.sh" | bash -s "$BRANCH"; then
               return 1
             fi
+
+            # Capture real git version & tag before Bazel sandbox strips .git
+            local KSU_GIT_VER=""
+            local KSU_GIT_TAG=""
+            if [ -d "$KROOT/KernelSU-Next/.git" ]; then
+              git -C "$KROOT/KernelSU-Next" fetch --unshallow --tags 2>/dev/null || git -C "$KROOT/KernelSU-Next" fetch --tags 2>/dev/null || true
+              KSU_GIT_VER=$(git -C "$KROOT/KernelSU-Next" rev-list --count HEAD 2>/dev/null || true)
+              KSU_GIT_TAG=$(git -C "$KROOT/KernelSU-Next" describe --tags --abbrev=0 2>/dev/null || true)
+            fi
+            echo "[INFO] Detected KSU_GIT_VER=${KSU_GIT_VER:-empty} KSU_GIT_TAG=${KSU_GIT_TAG:-empty}"
+
             if [ -L "$COMMON_DIR/drivers/kernelsu" ]; then
               local TARGET_KSU
               TARGET_KSU=$(readlink -f "$COMMON_DIR/drivers/kernelsu")
               rm -f "$COMMON_DIR/drivers/kernelsu"
               cp -a "$TARGET_KSU" "$COMMON_DIR/drivers/kernelsu"
             fi
-            [ -d "$COMMON_DIR/drivers/kernelsu" ]
+            [ -d "$COMMON_DIR/drivers/kernelsu" ] || return 1
+
+            # Ensure all uapi headers (e.g. uapi/app_profile.h) are reachable inside Bazel sandbox
+            if [ -d "$KROOT/KernelSU-Next" ]; then
+              local FOUND_APP_PROF
+              FOUND_APP_PROF=$(find "$KROOT/KernelSU-Next" -name "app_profile.h" | head -n 1 || true)
+              if [ -n "$FOUND_APP_PROF" ]; then
+                local UAPI_SRC_DIR
+                UAPI_SRC_DIR=$(dirname "$FOUND_APP_PROF")
+                echo "[INFO] Found uapi headers at: $UAPI_SRC_DIR"
+                mkdir -p "$COMMON_DIR/drivers/kernelsu/uapi" "$COMMON_DIR/drivers/kernelsu/include/uapi"
+                cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/uapi/" 2>/dev/null || true
+                cp -an "$UAPI_SRC_DIR/"* "$COMMON_DIR/drivers/kernelsu/include/uapi/" 2>/dev/null || true
+              fi
+            fi
+
+            # Inject real version/tag at top and explicit include paths at bottom of Kbuild (Bazel sandbox has no .git)
+            if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
+              local KBUILD_TMP="$WORK_DIR/Kbuild.patched"
+              {
+                [ -n "$KSU_GIT_VER" ] && echo "KSU_GIT_VERSION := $KSU_GIT_VER"
+                [ -n "$KSU_GIT_TAG" ] && echo "KSU_VERSION_TAG := $KSU_GIT_TAG"
+                cat "$COMMON_DIR/drivers/kernelsu/Kbuild"
+                echo ""
+                echo 'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(srctree)/$(src)/uapi'
+              } > "$KBUILD_TMP"
+              mv "$KBUILD_TMP" "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              echo "[INFO] Patched drivers/kernelsu/Kbuild (top 4 + bottom 4 lines):"
+              head -n 4 "$COMMON_DIR/drivers/kernelsu/Kbuild"
+              tail -n 4 "$COMMON_DIR/drivers/kernelsu/Kbuild"
+            fi
+            return 0
           }
 
           # Helper to verify KSU calls match SUSFS v2.x API (void __user **user_info, no v1 struct cast)
